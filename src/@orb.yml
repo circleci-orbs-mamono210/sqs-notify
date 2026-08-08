@@ -1,0 +1,12 @@
+---
+version: 2.1
+
+description: >
+  Send CircleCI job result messages to Amazon SQS. The messages can be
+  consumed by AWS Lambda and forwarded to Slack or another notification
+  service. The orb provides commands for unconditional and failure-only
+  notifications, together with a configurable executor that already
+  carries the AWS CLI and jq.
+display:
+  home_url: "https://github.com/circleci-orbs-mamono210/sqs-notify"
+  source_url: "https://github.com/circleci-orbs-mamono210/sqs-notify"

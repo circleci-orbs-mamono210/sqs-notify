@@ -1,0 +1,91 @@
+---
+description: >
+  Send a CircleCI job result message to Amazon SQS. The step runs
+  unconditionally, so use it for success notifications or place it after a
+  step that reports the outcome. Use 'notify-failure' when the message
+  should only be sent for a failing job.
+parameters:
+  additional-json:
+    default: '{}'
+    description: >
+      JSON object merged into the message body, for example
+      '{"slack_channel":"ci-alerts"}'. Keys collide with the fields the orb
+      generates, so a key of the same name replaces the generated value.
+      A value that is not a JSON object always fails the step.
+    type: string
+  aws-profile:
+    default: ''
+    description: >
+      AWS CLI profile name, passed as '--profile'. Empty uses the default
+      credential resolution, which is what OIDC based setups need.
+    type: string
+  aws-region:
+    default: ''
+    description: >
+      AWS region, passed as '--region'. Empty relies on the region already
+      configured in the job, for example through 'AWS_DEFAULT_REGION'.
+    type: string
+  component:
+    default: ''
+    description: >
+      Name of the check that produced the result, for example 'yamllint' or
+      'pytest'. A consumer normally uses it to decide which channel the
+      message belongs in.
+    type: string
+  deduplication-id:
+    default: ''
+    description: >
+      MessageDeduplicationId for FIFO queues. Empty uses the CircleCI
+      workflow job ID and the status. Requires 'message-group-id', because
+      Amazon SQS only accepts a deduplication ID on a FIFO queue.
+    type: string
+  fail-on-error:
+    default: false
+    description: >
+      Fail the step when the message cannot be delivered. The default keeps
+      a notification problem from turning a passing job red. Configuration
+      mistakes, such as an 'additional-json' value that is not a JSON
+      object, always fail the step regardless of this parameter.
+    type: boolean
+  message-group-id:
+    default: ''
+    description: >
+      MessageGroupId for FIFO queues, passed as '--message-group-id'. Leave
+      empty for standard queues, because Amazon SQS rejects the argument
+      there.
+    type: string
+  pipeline-number:
+    default: ''
+    description: >
+      Value for the 'pipeline_number' field of the message. Pipeline values
+      are out of scope inside an orb, so pass '<< pipeline.number >>' from
+      the calling configuration when the field is needed.
+    type: string
+  queue-url:
+    default: SQS_QUEUE_URL
+    description: >
+      Name of the environment variable holding the SQS queue URL. The URL
+      itself stays in a project or context environment variable rather than
+      in the configuration file.
+    type: env_var_name
+  status:
+    default: success
+    description: >
+      Value for the 'status' field of the message body.
+    enum: [success, failed, canceled]
+    type: enum
+steps:
+  - run:
+      name: Send << parameters.status >> notification to Amazon SQS
+      environment:
+        PARAM_ADDITIONAL_JSON: '<< parameters.additional-json >>'
+        PARAM_AWS_PROFILE: '<< parameters.aws-profile >>'
+        PARAM_AWS_REGION: '<< parameters.aws-region >>'
+        PARAM_COMPONENT: '<< parameters.component >>'
+        PARAM_DEDUPLICATION_ID: '<< parameters.deduplication-id >>'
+        PARAM_FAIL_ON_ERROR: '<< parameters.fail-on-error >>'
+        PARAM_MESSAGE_GROUP_ID: '<< parameters.message-group-id >>'
+        PARAM_PIPELINE_NUMBER: '<< parameters.pipeline-number >>'
+        PARAM_QUEUE_URL_ENV: '<< parameters.queue-url >>'
+        PARAM_STATUS: '<< parameters.status >>'
+      command: <<include(scripts/send-message.sh)>>

@@ -1,0 +1,22 @@
+---
+description: >
+  CircleCI executor for sending notifications to Amazon SQS. The image
+  already provides the AWS CLI and jq, which are the only tools the orb
+  needs at run time.
+docker:
+  - image: '<< parameters.image >>'
+parameters:
+  image:
+    default: cimg/aws:2026.07
+    description: >
+      Docker image used by the executor. The image has to provide both the
+      AWS CLI and jq.
+    type: string
+  resource_class:
+    default: small
+    description: >
+      CircleCI resource class. Sending a single message is not a demanding
+      job, so the smallest class is usually enough.
+    enum: ["small", "medium", "medium+", "large"]
+    type: enum
+resource_class: '<< parameters.resource_class >>'

@@ -1,0 +1,365 @@
+---
+version: 2.1
+
+orbs:
+  sqs-notify: orbss/sqs-notify@dev:<< pipeline.git.revision >>
+  orb-tools: circleci/orb-tools@11.1
+
+filters: &filters
+  tags:
+    only: /.*/
+
+commands:
+  install-mock-aws:
+    description: >
+      Install the committed mock as the 'aws' command. Sending a real
+      message would need credentials and a real queue, so the tests assert
+      on the request the orb built instead.
+    steps:
+      - run:
+          name: Install mock AWS CLI
+          command: |
+            set -euo pipefail
+
+            test -s tests/mock-aws.sh
+
+            mkdir -p /tmp/mock-bin
+            install -m 0755 tests/mock-aws.sh /tmp/mock-bin/aws
+
+            echo 'export PATH="/tmp/mock-bin:${PATH}"' >> "${BASH_ENV}"
+
+            # Smoke test the mock, then clear its output. A leftover file
+            # would let a later assertion pass even if the orb never ran.
+            MOCK_AWS_ARGUMENTS_FILE=/tmp/mock-probe-arguments \
+              MOCK_AWS_MESSAGE_BODY_FILE=/tmp/mock-probe-body.json \
+              /tmp/mock-bin/aws probe
+
+            rm -f /tmp/aws-arguments /tmp/aws-message-body.json
+
+  write-script-defaults:
+    description: >
+      Write the full set of PARAM_* defaults used by the tests that invoke
+      'src/scripts/send-message.sh' directly. Those tests assert on
+      behaviour the orb command cannot express, such as a step that has to
+      fail, so they need every parameter the command would otherwise
+      supply.
+    steps:
+      - run:
+          name: Write send-message.sh parameter defaults
+          command: |
+            set -euo pipefail
+
+            : > /tmp/script-defaults.sh
+
+            {
+              echo "export PARAM_ADDITIONAL_JSON='{}'"
+              echo "export PARAM_AWS_PROFILE=''"
+              echo "export PARAM_AWS_REGION=''"
+              echo "export PARAM_COMPONENT='direct-invocation'"
+              echo "export PARAM_DEDUPLICATION_ID=''"
+              echo "export PARAM_FAIL_ON_ERROR='false'"
+              echo "export PARAM_MESSAGE_GROUP_ID=''"
+              echo "export PARAM_PIPELINE_NUMBER=''"
+              echo "export PARAM_QUEUE_URL_ENV='SQS_QUEUE_URL'"
+              echo "export PARAM_STATUS='failed'"
+            } >> /tmp/script-defaults.sh
+
+            echo 'Defaults written:'
+            cat /tmp/script-defaults.sh
+
+jobs:
+  command-tests:
+    executor: sqs-notify/default
+    environment:
+      SQS_QUEUE_URL: https://sqs.ap-northeast-1.amazonaws.com/123456789012/circleci-notifications
+    steps:
+      - checkout
+      - install-mock-aws
+
+      - sqs-notify/notify:
+          aws-region: ap-northeast-1
+          component: yamllint
+          status: success
+
+      - run:
+          name: Verify the request the orb sent
+          command: |
+            set -euo pipefail
+
+            test -s /tmp/aws-arguments
+            test -s /tmp/aws-message-body.json
+
+            echo 'Arguments:'
+            cat /tmp/aws-arguments
+
+            echo 'Message body:'
+            jq . /tmp/aws-message-body.json
+
+            # The mock writes one argument per line, so 'sqs' cannot be
+            # matched inside the queue URL by accident.
+            grep -qxF 'sqs' /tmp/aws-arguments
+            grep -qxF 'send-message' /tmp/aws-arguments
+            grep -qxF -- '--region' /tmp/aws-arguments
+            grep -qxF 'ap-northeast-1' /tmp/aws-arguments
+            grep -qxF "${SQS_QUEUE_URL}" /tmp/aws-arguments
+
+            # Amazon SQS rejects FIFO arguments on a standard queue, so
+            # they must be absent unless message-group-id was set.
+            ! grep -qxF -- '--message-group-id' /tmp/aws-arguments
+            ! grep -qxF -- '--message-deduplication-id' /tmp/aws-arguments
+
+            test "$(jq -r '.schema_version' /tmp/aws-message-body.json)" = '1'
+            test "$(jq -r '.source' /tmp/aws-message-body.json)" = 'circleci'
+            test "$(jq -r '.status' /tmp/aws-message-body.json)" = 'success'
+            test "$(jq -r '.component' /tmp/aws-message-body.json)" = 'yamllint'
+            test "$(jq -r '.job' /tmp/aws-message-body.json)" = "${CIRCLE_JOB}"
+            test "$(jq -r '.revision' /tmp/aws-message-body.json)" = "${CIRCLE_SHA1}"
+            test "$(jq -r '.build_url' /tmp/aws-message-body.json)" = "${CIRCLE_BUILD_URL}"
+
+            # pipeline-number was not passed, so the field stays empty
+            # rather than disappearing from the message.
+            test "$(jq -r '.pipeline_number' /tmp/aws-message-body.json)" = ''
+
+      - sqs-notify/notify:
+          aws-profile: notification-profile
+          component: yamllint
+          status: canceled
+
+      - run:
+          name: Verify aws-profile and an omitted aws-region
+          command: |
+            set -euo pipefail
+
+            grep -qxF -- '--profile' /tmp/aws-arguments
+            grep -qxF 'notification-profile' /tmp/aws-arguments
+
+            ! grep -qxF -- '--region' /tmp/aws-arguments
+
+            test "$(jq -r '.status' /tmp/aws-message-body.json)" = 'canceled'
+
+      - run:
+          name: Verify notify-failure carries when:on_fail
+          command: |
+            set -euo pipefail
+
+            # An 'on_fail' step is only reached by failing the job, and a
+            # failed job stays failed, so the wiring is checked here in the
+            # source rather than end to end.
+            grep -q 'when: on_fail' src/commands/notify-failure.yml
+
+  parameter-tests:
+    executor: sqs-notify/default
+    environment:
+      SQS_QUEUE_URL: https://sqs.ap-northeast-1.amazonaws.com/123456789012/circleci-notifications.fifo
+    steps:
+      - checkout
+      - install-mock-aws
+
+      - sqs-notify/notify:
+          additional-json: '{"slack_channel":"ci-alerts","severity":"high"}'
+          aws-region: ap-northeast-1
+          component: pytest
+          message-group-id: slack-ci-notifications
+          pipeline-number: "42"
+          status: failed
+
+      - run:
+          name: Verify additional-json, FIFO arguments and pipeline-number
+          command: |
+            set -euo pipefail
+
+            echo 'Message body:'
+            jq . /tmp/aws-message-body.json
+
+            test "$(jq -r '.slack_channel' /tmp/aws-message-body.json)" = 'ci-alerts'
+            test "$(jq -r '.severity' /tmp/aws-message-body.json)" = 'high'
+            test "$(jq -r '.status' /tmp/aws-message-body.json)" = 'failed'
+            test "$(jq -r '.pipeline_number' /tmp/aws-message-body.json)" = '42'
+
+            grep -qxF -- '--message-group-id' /tmp/aws-arguments
+            grep -qxF 'slack-ci-notifications' /tmp/aws-arguments
+
+            # An omitted deduplication-id falls back to the job ID and the
+            # status, which is what stops a rerun from being deduplicated
+            # against the original run.
+            grep -qxF -- '--message-deduplication-id' /tmp/aws-arguments
+            grep -qxF "${CIRCLE_WORKFLOW_JOB_ID}-failed" /tmp/aws-arguments
+
+      - sqs-notify/notify:
+          aws-region: ap-northeast-1
+          component: pytest
+          deduplication-id: fixed-deduplication-id
+          message-group-id: slack-ci-notifications
+          status: failed
+
+      - run:
+          name: Verify an explicit deduplication-id
+          command: |
+            set -euo pipefail
+
+            grep -qxF 'fixed-deduplication-id' /tmp/aws-arguments
+
+  error-handling-tests:
+    executor: sqs-notify/default
+    environment:
+      SQS_QUEUE_URL: https://sqs.ap-northeast-1.amazonaws.com/123456789012/circleci-notifications
+    steps:
+      - checkout
+      - install-mock-aws
+      - write-script-defaults
+
+      - run:
+          name: Verify a failing request is tolerated by default
+          environment:
+            MOCK_AWS_EXIT_CODE: "255"
+          command: |
+            set -euo pipefail
+            # shellcheck source=/dev/null
+            source /tmp/script-defaults.sh
+
+            bash src/scripts/send-message.sh
+
+            echo 'A failing request exited 0 with fail-on-error disabled.'
+
+      - run:
+          name: Verify fail-on-error turns a failing request into a failure
+          environment:
+            MOCK_AWS_EXIT_CODE: "255"
+          command: |
+            set -euo pipefail
+            # shellcheck source=/dev/null
+            source /tmp/script-defaults.sh
+
+            if PARAM_FAIL_ON_ERROR='true' bash src/scripts/send-message.sh; then
+              echo 'Expected a non-zero exit code with fail-on-error enabled.' >&2
+              exit 1
+            fi
+
+      - run:
+          name: Verify an empty queue URL is reported
+          command: |
+            set -euo pipefail
+            # shellcheck source=/dev/null
+            source /tmp/script-defaults.sh
+
+            SQS_QUEUE_URL='' bash src/scripts/send-message.sh
+
+            if SQS_QUEUE_URL='' PARAM_FAIL_ON_ERROR='true' bash src/scripts/send-message.sh; then
+              echo 'Expected an empty queue URL to fail with fail-on-error enabled.' >&2
+              exit 1
+            fi
+
+      - run:
+          name: Verify a missing AWS CLI is reported
+          command: |
+            set -euo pipefail
+            # shellcheck source=/dev/null
+            source /tmp/script-defaults.sh
+
+            # Only jq on PATH, so the AWS CLI is missing regardless of where
+            # the executor image installs it.
+            mkdir -p /tmp/jq-only-bin
+            ln -sf "$(command -v jq)" /tmp/jq-only-bin/jq
+
+            # An absolute path, because the PATH assignment applies to the
+            # lookup of the interpreter itself.
+            PATH='/tmp/jq-only-bin' /bin/bash src/scripts/send-message.sh
+
+            if PATH='/tmp/jq-only-bin' PARAM_FAIL_ON_ERROR='true' /bin/bash src/scripts/send-message.sh; then
+              echo 'Expected a missing AWS CLI to fail with fail-on-error enabled.' >&2
+              exit 1
+            fi
+
+      - run:
+          name: Verify invalid additional-json always fails
+          command: |
+            set -euo pipefail
+            # shellcheck source=/dev/null
+            source /tmp/script-defaults.sh
+
+            # fail-on-error stays false here. A configuration mistake is not
+            # a delivery problem, so it has to fail the step either way.
+            for value in 'not json' '[1,2,3]' '"a string"' '42'; do
+              if PARAM_ADDITIONAL_JSON="${value}" bash src/scripts/send-message.sh; then
+                echo "Expected additional-json ${value} to fail the step." >&2
+                exit 1
+              fi
+            done
+
+      - run:
+          name: Verify deduplication-id without message-group-id fails
+          command: |
+            set -euo pipefail
+            # shellcheck source=/dev/null
+            source /tmp/script-defaults.sh
+
+            if PARAM_DEDUPLICATION_ID='orphan-id' bash src/scripts/send-message.sh; then
+              echo 'Expected a deduplication ID without a message group to fail.' >&2
+              exit 1
+            fi
+
+  resource-class-tests:
+    executor:
+      name: sqs-notify/default
+      resource_class: medium
+    environment:
+      SQS_QUEUE_URL: https://sqs.ap-northeast-1.amazonaws.com/123456789012/circleci-notifications
+    steps:
+      - checkout
+
+      - run:
+          name: Verify the executor provides the AWS CLI and jq
+          command: |
+            set -euo pipefail
+
+            aws --version
+            jq --version
+
+      - install-mock-aws
+
+      - sqs-notify/notify:
+          aws-region: ap-northeast-1
+          component: resource-class
+          status: success
+
+      - run:
+          name: Verify the message was built on a non-default resource class
+          command: |
+            set -euo pipefail
+
+            test "$(jq -r '.component' /tmp/aws-message-body.json)" = 'resource-class'
+
+workflows:
+  test-deploy:
+    jobs:
+      - command-tests:
+          filters: *filters
+
+      - parameter-tests:
+          filters: *filters
+
+      - error-handling-tests:
+          filters: *filters
+
+      - resource-class-tests:
+          filters: *filters
+
+      - orb-tools/pack:
+          filters: *filters
+
+      - orb-tools/publish:
+          orb-name: orbss/sqs-notify
+          vcs-type: << pipeline.project.type >>
+          pub-type: production
+          requires:
+            - orb-tools/pack
+            - command-tests
+            - error-handling-tests
+            - parameter-tests
+            - resource-class-tests
+          context: CIRCLECI_ORBS
+          filters:
+            branches:
+              ignore: /.*/
+            tags:
+              only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
